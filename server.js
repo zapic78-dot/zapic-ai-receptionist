@@ -1,5 +1,5 @@
 // Zapic AI Receptionist - prototype
-// Website (signup, plans, business setup, dashboard) + Vapi webhook in one small Express app.
+// Website (signup, plans, business setup, dashboard) + our own phone-call pipeline (voice.js).
 const express = require('express');
 const crypto = require('crypto');
 const fs = require('fs');
@@ -198,12 +198,13 @@ app.get('/dashboard', requireUser, (req, res) => {
   const used = Math.ceil(calls.filter((c) => c.at.startsWith(month)).reduce((s, c) => s + (c.seconds || 0), 0) / 60);
   const orders = db.orders.filter((o) => o.businessId === b.id).sort((x, y) => y.at.localeCompare(x.at));
   const pct = Math.min(100, Math.round((used / plan.minutes) * 100));
-  const fwd = b.aiNumber
-    ? `<p>Forward your missed calls to <b>${esc(b.aiNumber)}</b>. Typical codes (they vary by carrier, so confirm with yours):</p>
-       <pre>AT&amp;T / T-Mobile - when busy:      **67*${esc(digits(b.aiNumber))}#
-AT&amp;T / T-Mobile - no answer:      **61*${esc(digits(b.aiNumber))}#
-Verizon - no answer:             *71${esc(digits(b.aiNumber))}
-Verizon - busy:                  *90${esc(digits(b.aiNumber))}
+  const line = b.aiNumber || env('SHARED_AI_NUMBER');
+  const fwd = line
+    ? `<p>Forward your missed calls to <b>${esc(line)}</b>. Typical codes (they vary by carrier, so confirm with yours):</p>
+       <pre>AT&amp;T / T-Mobile - when busy:      **67*${esc(digits(line))}#
+AT&amp;T / T-Mobile - no answer:      **61*${esc(digits(line))}#
+Verizon - no answer:             *71${esc(digits(line))}
+Verizon - busy:                  *90${esc(digits(line))}
 Turn off: ##67#  ##61#  (Verizon: *73 / *91)</pre>`
     : `<p>We're assigning your AI phone line. You'll get an email when it's ready, and it will show here.</p>`;
   res.send(page(req, 'Dashboard', `<h1>${esc(b.name || 'Your business')}</h1><p class="sub">${esc(plan.name)} plan - ${plan.minutes} minutes/month</p>
@@ -224,7 +225,7 @@ app.get('/admin', adminAuth, (req, res) => {
   res.send(page(req, 'Admin', `<h1>Admin</h1><div class="card"><table><tr><th>Business</th><th>Account</th><th>Plan</th><th>Their number</th><th>AI line assigned</th></tr>
   ${db.businesses.map((b) => { const u = db.users.find((x) => x.id === b.userId); return `<tr><td>${esc(b.name || '(not set up)')}</td><td>${esc(u && u.email)}</td><td>${esc(b.plan)}</td><td>${esc(b.ownerPhone)}</td>
   <td><form method="post" action="/admin/assign" style="display:flex;gap:6px"><input type="hidden" name="id" value="${b.id}"><input name="aiNumber" value="${esc(b.aiNumber)}" placeholder="+12065550123"><button style="margin:0">Save</button></form></td></tr>`; }).join('')}</table></div>
-  <p class="sub">Put each phone number you bought in Vapi here for the right business. The webhook matches the number that was called to the business.</p>`));
+  <p class="sub">Optional. If you leave a business's box empty, it uses the shared line (SHARED_AI_NUMBER in your settings) and is recognised by the number that forwards the call. Give a customer their own Twilio number here if forwarding doesn't pass their number through.</p>`));
 });
 app.post('/admin/assign', adminAuth, async (req, res) => {
   const b = db.businesses.find((x) => x.id === req.body.id);
@@ -235,127 +236,7 @@ app.post('/admin/assign', adminAuth, async (req, res) => {
   res.redirect('/admin');
 });
 
-// ---------- Vapi webhook ----------
-function buildPrompt(b) {
-  return `You are the phone receptionist for ${b.name}, a ${b.type}. You answer calls when the owner is busy.
-
-ABSOLUTE RULES
-- You are an AI assistant. The greeting already says so; if asked, say it plainly. Calls may be recorded.
-- Use ONLY the business information below. Never invent menu items, prices, hours or policies. If you don't know, say you'll pass the question to the owner and take a message.
-- Keep replies short and natural, one or two sentences. Ask one question at a time.
-- To take an order: collect items (with quantities), customer name, callback phone number, and pickup or delivery (only if the business offers it). Read the full order back with an estimated total and ask "Is that correct?". Only after they confirm, call submit_order with kind "order".
-- If the caller just wants to leave a message or you can't help, take name, phone number and the message, then call submit_order with kind "message".
-- Never take credit card numbers. Payment is handled by the business at pickup.
-- After submitting, tell the caller the owner has received it, thank them, and end the call politely.
-
-BUSINESS INFO
-Name: ${b.name}
-Address: ${b.address || 'not provided'}
-Hours: ${b.hours || 'not provided'}
-
-MENU / SERVICES
-${b.menu || 'not provided'}
-
-OWNER'S INSTRUCTIONS ON HOW TO TALK AND BEHAVE
-${b.instructions || 'Be friendly, polite and efficient.'}`;
-}
-function assistantFor(b) {
-  const url = `${PUBLIC_URL}/vapi/webhook`;
-  return {
-    name: b.name,
-    firstMessage: b.greeting || `Thanks for calling ${b.name}! I'm an AI assistant, and this call may be recorded. How can I help you?`,
-    model: {
-      provider: env('LLM_PROVIDER', 'openai'), model: env('LLM_MODEL', 'gpt-4o-mini'), temperature: 0.3,
-      messages: [{ role: 'system', content: buildPrompt(b) }],
-      tools: [{
-        type: 'function',
-        function: {
-          name: 'submit_order',
-          description: 'Send a confirmed order or a message to the business owner. Call once, after the caller confirmed.',
-          parameters: {
-            type: 'object',
-            properties: {
-              kind: { type: 'string', enum: ['order', 'message'] },
-              customer_name: { type: 'string' },
-              customer_phone: { type: 'string' },
-              fulfillment: { type: 'string', description: 'pickup or delivery (orders only)' },
-              items: { type: 'string', description: 'Order items with quantities, or the message text' },
-              total_estimate: { type: 'string' },
-              notes: { type: 'string' },
-            },
-            required: ['kind', 'customer_name', 'customer_phone', 'items'],
-          },
-        },
-      }],
-    },
-    voice: { provider: env('VOICE_PROVIDER', 'azure'), voiceId: env('VOICE_ID', 'andrew') },
-    server: { url, headers: env('VAPI_SECRET') ? { 'x-vapi-secret': env('VAPI_SECRET') } : undefined },
-    serverMessages: ['tool-calls', 'end-of-call-report'],
-    endCallFunctionEnabled: true,
-    maxDurationSeconds: 600,
-    silenceTimeoutSeconds: 30,
-    metadata: { businessId: b.id },
-  };
-}
-function findBusiness(msg) {
-  const call = msg.call || {};
-  const called = normPhone((call.phoneNumber && call.phoneNumber.number) || (msg.phoneNumber && msg.phoneNumber.number) || '');
-  let b = called && db.businesses.find((x) => normPhone(x.aiNumber) === called);
-  if (!b && call.assistant && call.assistant.metadata && call.assistant.metadata.businessId) b = db.businesses.find((x) => x.id === call.assistant.metadata.businessId);
-  if (!b && call.metadata && call.metadata.businessId) b = db.businesses.find((x) => x.id === call.metadata.businessId);
-  if (!b && call.assistantOverrides && call.assistantOverrides.metadata) b = db.businesses.find((x) => x.id === call.assistantOverrides.metadata.businessId);
-  return b || null;
-}
-
-app.post('/vapi/webhook', async (req, res) => {
-  if (env('VAPI_SECRET') && !safeEq(String(req.headers['x-vapi-secret'] || ''), env('VAPI_SECRET'))) return res.status(401).json({ error: 'bad secret' });
-  const msg = req.body.message || {};
-  try {
-    if (msg.type === 'assistant-request') {
-      const b = findBusiness(msg);
-      if (!b || !b.name) {
-        return res.json({ assistant: { firstMessage: "Sorry, this number isn't set up yet. Please try again later. Goodbye.", model: { provider: 'openai', model: 'gpt-4o-mini', messages: [{ role: 'system', content: 'Say goodbye and end the call.' }] }, voice: { provider: env('VOICE_PROVIDER', 'azure'), voiceId: env('VOICE_ID', 'andrew') } } });
-      }
-      return res.json({ assistant: assistantFor(b) });
-    }
-
-    if (msg.type === 'tool-calls') {
-      const b = findBusiness(msg);
-      const list = msg.toolCallList || (msg.toolWithToolCallList || []).map((t) => t.toolCall || t);
-      const results = [];
-      for (const t of list) {
-        const name = t.name || (t.function && t.function.name);
-        let args = t.arguments || (t.function && t.function.arguments) || {};
-        if (typeof args === 'string') { try { args = JSON.parse(args); } catch (_) { args = {}; } }
-        if (name === 'submit_order' && b) {
-          const o = { id: uid(), businessId: b.id, at: new Date().toISOString(), kind: args.kind || 'order', customerName: args.customer_name || '',
-            customerPhone: args.customer_phone || (msg.call && msg.call.customer && msg.call.customer.number) || '', fulfillment: args.fulfillment || '',
-            items: args.items || '', total: args.total_estimate || '', notes: args.notes || '' };
-          db.orders.push(o); save();
-          sendMail(b.ownerEmail, `${o.kind === 'order' ? 'New order' : 'New message'} from ${o.customerName || 'a caller'}`,
-            `${o.kind === 'order' ? 'NEW ORDER' : 'NEW MESSAGE'} - ${b.name}\n\nName: ${o.customerName}\nPhone: ${o.customerPhone}\n${o.fulfillment ? 'Type: ' + o.fulfillment + '\n' : ''}\n${o.items}\n${o.total ? '\nEstimated total: ' + o.total : ''}${o.notes ? '\nNotes: ' + o.notes : ''}\n\nDashboard: ${PUBLIC_URL}/dashboard`);
-          results.push({ toolCallId: t.id, result: 'Sent to the owner successfully.' });
-        } else results.push({ toolCallId: t.id, result: 'Unknown tool or business.' });
-      }
-      return res.json({ results });
-    }
-
-    if (msg.type === 'end-of-call-report') {
-      const b = findBusiness(msg);
-      if (b) {
-        const seconds = Math.round(msg.durationSeconds || (msg.call && msg.call.startedAt && msg.call.endedAt ? (new Date(msg.call.endedAt) - new Date(msg.call.startedAt)) / 1000 : 0) || 0);
-        db.calls.push({ id: uid(), businessId: b.id, at: new Date().toISOString(), vapiCallId: msg.call && msg.call.id,
-          from: (msg.call && msg.call.customer && msg.call.customer.number) || '', seconds, summary: msg.summary || (msg.analysis && msg.analysis.summary) || '',
-          transcript: msg.transcript || '', cost: msg.cost || null, endedReason: msg.endedReason || '' });
-        save();
-      }
-      return res.json({ ok: true });
-    }
-    res.json({ ok: true }); // other message types are ignored
-  } catch (e) {
-    console.error('webhook error', e); res.status(500).json({ error: 'server error' });
-  }
-});
-
+// ---------- phone calls (Twilio + Deepgram + OpenAI) ----------
 app.get('/health', (req, res) => res.send('ok'));
-app.listen(PORT, () => console.log(`Zapic AI Receptionist running on ${PUBLIC_URL} (port ${PORT})`));
+const server = app.listen(PORT, () => console.log(`Zapic AI Receptionist running on ${PUBLIC_URL} (port ${PORT})`));
+require('./voice')({ app, server, db, save, uid, env, normPhone, sendMail, PUBLIC_URL });

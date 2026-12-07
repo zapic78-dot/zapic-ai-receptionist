@@ -1,45 +1,70 @@
 # Zapic AI Receptionist (prototype)
 
-A small website where a business owner signs up, picks a plan, enters their business info and how the AI should talk, and then missed calls get answered by an AI that takes orders/messages and emails them to the owner.
+A website where a business owner signs up, picks a plan, enters their business info and how the AI should talk, and then missed calls get answered by an AI that takes orders/messages and emails them to the owner.
 
-**Flow:** customer's phone (busy/no answer) -> forwards to your AI line (Vapi number) -> Vapi calls this server -> server loads that business's info -> AI talks -> order saved + emailed.
+**No Vapi.** The call handling is our own code (`voice.js`):
 
-## Run it on your computer
+```
+caller -> owner's phone (busy/no answer) -> forwards to your Twilio number
+       -> Twilio streams the call audio to this server
+       -> Deepgram turns speech into text -> OpenAI decides what to say -> Deepgram turns it into a voice
+       -> order saved + emailed, call logged in the dashboard
+```
+
+## Run it
 
 ```bash
 npm install
-cp .env.example .env     # then edit .env
+cp .env.example .env     # fill in the keys (see below)
 npm start                # http://localhost:3000
 ```
 
-Open http://localhost:3000, sign up, choose a plan, fill in the setup page. You (the admin) manage numbers at `/admin` (login from `.env`).
+Sign up on the site, pick a plan, fill in the setup page. You manage everything at `/admin` (login from `.env`).
 
-## Connect it to real phone calls (Vapi)
+Run the automated test (uses fake phone/speech/AI services, so it costs nothing):
+```bash
+node test/e2e.js
+```
 
-1. Deploy this app somewhere with a public https URL (Render or Railway free/cheap tier works). Set the env vars from `.env.example`, set `PUBLIC_URL` to your real URL, and **add a persistent disk** (or set `DATA_DIR` to it) so `data/db.json` survives restarts.
-2. Create a Vapi account (vapi.ai) and get a phone number (Vapi sells numbers, or import one from Twilio).
-3. In Vapi, open that phone number and set its **Server URL** to `https://YOUR-URL/vapi/webhook`. Choose **no assistant** on the number, because the server sends the right assistant on every call (Vapi's `assistant-request`).
-4. If you set `VAPI_SECRET`, configure the same secret on the number's server settings (header `x-vapi-secret`).
-5. Open `/admin`, paste that Vapi number into the business's "AI line assigned" box, and save. The owner gets an email, and the dashboard shows forwarding instructions.
-6. Test first by calling the Vapi number directly from your own phone.
-7. Then have the owner set "forward when busy / no answer" on their carrier to the AI line.
+## Accounts and keys you need
 
-## Things to double check against Vapi's current docs
+| What | Where | Goes in `.env` as |
+|---|---|---|
+| Phone number + call handling | twilio.com (trial gives test credit) | `TWILIO_AUTH_TOKEN`, `SHARED_AI_NUMBER` |
+| Speech-to-text and voice | deepgram.com | `DEEPGRAM_API_KEY` |
+| The AI brain | platform.openai.com | `OPENAI_API_KEY` |
+| Email for orders | Gmail App Password or any SMTP | `SMTP_*` |
 
-These were written from memory of Vapi's API and tested only with simulated requests, not a live call:
-- the `assistant-request` response shape (`{ assistant: {...} }`)
-- the voice provider/voice id (`VOICE_PROVIDER`, `VOICE_ID`), where you may need a different voice if Vapi rejects the default
-- how the secret header is configured
-- the field names in `end-of-call-report` (duration, summary)
+## Connect a real phone number
 
-The fastest check is one real test call, then look at Vapi's call logs for errors.
+1. Deploy (or use a Codespace with port 3000 set to **Public**) and set `PUBLIC_URL` to that https address in `.env`. Restart.
+2. In Twilio, buy a local number. Open it, and under **Voice Configuration -> A call comes in** choose **Webhook**, method **HTTP POST**, URL `https://YOUR-ADDRESS/twilio/voice`.
+3. Put that number in `.env` as `SHARED_AI_NUMBER`. Restart.
+4. Test: call the Twilio number from the phone number you entered as the business number in the setup page. The app recognises the owner calling from their own phone, so you can test without forwarding.
+5. Real use: the owner sets "forward when busy / no answer" on their carrier to the Twilio number (the dashboard shows the codes).
 
-## Not built yet (next steps)
+## How the app knows which business was called
 
-- Stripe subscriptions (plans are free trial for now) and blocking AI answers when minutes run out
-- Automatic number purchase through the Vapi/Twilio API (you assign numbers by hand in `/admin` for now)
+Checked in this order:
+1. **ForwardedFrom**: when a customer forwards their line, Twilio can tell us the original number. We match it to the business number they typed in setup. One shared Twilio number can then serve every customer. **This is carrier-dependent and not guaranteed**, so test it with each carrier.
+2. **A number assigned to that business** in `/admin` (use this if a customer's carrier doesn't pass the original number). Costs about $1.15/month per number at Twilio.
+3. **The caller is the business owner** (for testing only).
+
+If nothing matches, the caller hears a polite "could not connect" message. Watch the server log: every call prints `[call] To=... From=... ForwardedFrom=... -> business`.
+
+## Not tested against the real services yet
+
+The automated test proves the pipeline logic with fake services. These pieces are written from documentation and haven't had a real call yet, so expect a round of fixes on the first live call:
+- Deepgram settings (`STT_MODEL`, `TTS_VOICE`) and the audio format
+- Twilio streaming messages and hang-up behaviour
+- Interrupting the AI when the caller talks over it
+
+## Not built yet
+
+- Stripe subscriptions, and stopping AI answers when a plan's minutes run out (usage is tracked and shown)
+- Buying numbers automatically through the Twilio API
 - SMS alerts (needs A2P 10DLC registration), password reset, email verification
-- A real database (Postgres/SQLite) instead of the JSON file, once you have more than a handful of customers
+- A real database instead of the JSON file
 
 ## Legal basics
 
